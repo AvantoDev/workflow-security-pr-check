@@ -1,0 +1,368 @@
+# TEMPORARY (ST-4029): runs the new security-checks job from this PR's head so
+# the combined job can be tried on a real runner. The ruleset keeps running
+# main's pr-security.yml, so a PR can't test that file itself.
+# DELETE THIS FILE BEFORE MERGING PR #30.
+name: ST-4029 trial (remove before merge)
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  # ---- Combined checks: one job, one checkout ------------------------------
+  # Gitleaks, Semgrep, OSV-Scanner, actionlint, zizmor and Hadolint used to run as
+  # six separate jobs of 10-40 s each. GitHub bills every job rounded UP to a whole
+  # minute, so six short jobs cost six billed minutes per PR. They now run as steps
+  # of one job (ST-4029).
+  #
+  # How blocking works now:
+  # - Every tool step has `continue-on-error: true` and `if: !cancelled()`, so one
+  #   tool's failure never stops the others from running and reporting.
+  # - The final "Security gate" step reads each step's outcome, writes a table to
+  #   the job summary, names every failed tool with ::error::, and fails the job if
+  #   a tool in BLOCKING_TOOLS failed. To promote a warn-only tool to blocking, add
+  #   its step id to BLOCKING_TOOLS.
+  #
+  # Step order matters:
+  # - Semgrep runs FIRST: `semgrep ci` refuses to run on a dirty tree, and the
+  #   Gitleaks step deletes in-tree .gitleaks.toml files.
+  # - OSV runs LAST: it checks out the base and head commits in turn.
+  security-checks:
+    name: Security checks (Gitleaks, Semgrep, OSV, actionlint, zizmor, Hadolint)
+    runs-on: ubuntu-latest
+    env:
+      # SHAs are passed via env (not interpolated into scripts) to avoid any
+      # template-injection vector.
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+        with:
+          fetch-depth: 0          # Gitleaks scans base..head; OSV checks out base + head
+          persist-credentials: false   # no step pushes or fetches
+
+      # The org ruleset ignores `on:` path filters, so scoping is done here.
+      # actionlint/zizmor run only when the PR touches .github/workflows/;
+      # Hadolint only when the repo has a Dockerfile. If the diff cannot be
+      # computed, the workflow checks run anyway (fail toward scanning).
+      - name: Detect what this PR touches
+        id: scope
+        run: |
+          set -uo pipefail
+          workflows_changed=true
+          if changed=$(git diff --name-only "$BASE_SHA" "$HEAD_SHA"); then
+            if printf '%s\n' "$changed" | grep -q '^\.github/workflows/'; then
+              workflows_changed=true
+            else
+              workflows_changed=false
+            fi
+          else
+            echo "::warning::Could not diff base..head; running workflow checks anyway."
+          fi
+          if git ls-files -- 'Dockerfile' '**/Dockerfile' | grep -q .; then
+            has_dockerfile=true
+          else
+            has_dockerfile=false
+          fi
+          echo "workflows_changed=$workflows_changed has_dockerfile=$has_dockerfile"
+          echo "workflows_changed=$workflows_changed" >> "$GITHUB_OUTPUT"
+          echo "has_dockerfile=$has_dockerfile" >> "$GITHUB_OUTPUT"
+
+      # ---- BLOCKING: SAST -----------------------------------------------------
+      # Previously ran in the semgrep/semgrep container (job-level `container:`),
+      # which a shared job can't use. Same rules, version pinned to the one the
+      # container was running (1.186.0).
+      - name: SAST (Semgrep)
+        id: semgrep
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        env:
+          SEMGREP_RULES: "p/security-audit p/secrets p/owasp-top-ten"
+          # Optional: set as an org secret to send findings to Semgrep Cloud.
+          SEMGREP_APP_TOKEN: ${{ secrets.SEMGREP_APP_TOKEN }}
+        run: |
+          set -euo pipefail
+          pipx install --quiet semgrep==1.186.0
+          semgrep ci
+
+      # ---- BLOCKING: secrets ----------------------------------------------------
+      # Use the open-source gitleaks BINARY (MIT) via its official image.
+      # The gitleaks-ACTION wrapper requires a paid GITLEAKS_LICENSE for orgs;
+      # the binary does not. --redact hides secret values in logs.
+      #
+      # PERF: scan ONLY the commits this PR introduces (base..head) via
+      # --log-opts, instead of the entire repo history on every PR.
+      # NOTE: a secret already committed in history is NOT re-scanned here — run
+      # scripts/gitleaks-baseline.sh once per repo to catch legacy secrets.
+      - name: Secrets (Gitleaks)
+        id: gitleaks
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          # SECURITY: gitleaks AUTO-LOADS .gitleaks.toml from the scanned tree,
+          # which on the PR head is UNTRUSTED. A PR could add a secret AND a
+          # .gitleaks.toml allowlist suppressing it — the same self-approval
+          # bypass we closed for osv-scanner.toml. So we resolve the gitleaks
+          # config from the BASE (trusted, already-merged) commit ONLY, and
+          # delete any in-tree config so the head's cannot auto-load. New
+          # allowlist entries must be merged to the base branch first.
+          cfg_mount=() cfg_arg=()
+          if git show "$BASE_SHA:.gitleaks.toml" > "${RUNNER_TEMP:-/tmp}/gitleaks-base.toml" 2>/dev/null; then
+            cfg_mount=(-v "${RUNNER_TEMP:-/tmp}/gitleaks-base.toml:/config/.gitleaks.toml:ro")
+            cfg_arg=(--config /config/.gitleaks.toml)
+            echo "Gitleaks: applying allowlist config from base commit's .gitleaks.toml"
+          fi
+          find . \( -name '.gitleaks.toml' -o -name 'gitleaks.toml' \) -type f -delete
+
+          rc=0
+          # Pass 1 — the commit range. `--no-merges` keeps this cheap and avoids
+          # re-reporting the same secret once per side of every merge.
+          docker run --rm -v "$PWD:/repo" "${cfg_mount[@]}" -e BASE_SHA -e HEAD_SHA \
+            ghcr.io/gitleaks/gitleaks:v8.21.2 \
+            detect --source=/repo --redact -v "${cfg_arg[@]}" \
+            --log-opts="--no-merges ${BASE_SHA}..${HEAD_SHA}" || rc=1
+
+          # Pass 2 — the RESULTING TREE. This closes an evil-merge hole seen in
+          # the wild with this worm family: a merge commit can carry content in
+          # its tree while BOTH parents are clean, so `--no-merges`
+          # above steps straight over it. Scanning the checked-out merge result
+          # with --no-git catches whatever would actually land on the base branch,
+          # regardless of which commit introduced it.
+          #
+          # SCOPE: findings are then filtered to the files THIS PR touches
+          # (base..head, added/copied/modified/renamed). Reporting on untouched
+          # files made every pre-existing finding block every PR in the repo,
+          # including PRs unrelated to the flagged file — and that included the
+          # allowlist-first PR the base-only config rule above requires you to
+          # land before introducing a file. The base-only rule stays exactly as
+          # it is: allowlist in one PR, introduce the file in the next. Evil-merge coverage is
+          # unaffected: content a merge commit carries in its tree still shows up
+          # in `git diff base..head`, which compares TREES, not commit ancestry.
+          # Legacy findings on untouched files are handled by the one-time
+          # scripts/gitleaks-baseline.sh sweep, not by blocking unrelated PRs.
+          echo "Gitleaks: second pass over the merge result (evil-merge coverage)"
+          # -z: NUL-delimited and UNQUOTED. Without it git quotes paths holding
+          # newlines/specials, which would never match the report's raw .File and
+          # would silently drop a real finding on an attacker-named file.
+          if ! git diff -z --name-only --diff-filter=ACMR "$BASE_SHA" "$HEAD_SHA" \
+               > "${RUNNER_TEMP:-/tmp}/changed.txt"; then
+            echo "::error::Gitleaks: could not compute the PR's changed files."
+            exit 1
+          fi
+          rm -f "${RUNNER_TEMP:-/tmp}/tree.json"
+          docker run --rm -v "$PWD:/repo" -v "${RUNNER_TEMP:-/tmp}:/report" "${cfg_mount[@]}" \
+            ghcr.io/gitleaks/gitleaks:v8.21.2 \
+            detect --source=/repo --redact -v --no-git "${cfg_arg[@]}" \
+            --report-format json --report-path /report/tree.json && rc2=0 || rc2=$?
+
+          # gitleaks exits 0 (clean) or 1 (leaks found); anything else is a
+          # scanner/runtime error, which must fail closed rather than pass.
+          if [ "$rc2" -gt 1 ]; then
+            echo "::error::Gitleaks: tree pass failed to run (exit $rc2)."
+            rc=1
+          fi
+
+          # Fail only on findings whose File is in this PR's changed set.
+          # NOTE: with --source=/repo, gitleaks reports .File as the FULL scanned
+          # path ("/repo/src/x.py"), not repo-relative — verified against
+          # v8.21.2. Strip the mount prefix before comparing, or nothing ever
+          # matches and every finding is silently dropped (fail-open).
+          if [ -s "${RUNNER_TEMP:-/tmp}/tree.json" ]; then
+            if ! jq --rawfile changed "${RUNNER_TEMP:-/tmp}/changed.txt" '
+                   ($changed | split("\u0000") | map(select(length > 0))) as $ch
+                   | map(.File |= sub("^/repo/"; ""))
+                   | map(select(.File as $f | $ch | index($f)))
+                 ' "${RUNNER_TEMP:-/tmp}/tree.json" \
+                 > "${RUNNER_TEMP:-/tmp}/tree-scoped.json"; then
+              echo "::error::Gitleaks: could not filter the tree report to the PR diff."
+              exit 1
+            fi
+
+            n=$(jq 'length' "${RUNNER_TEMP:-/tmp}/tree-scoped.json") || n=""
+            total=$(jq 'length' "${RUNNER_TEMP:-/tmp}/tree.json") || total=""
+            if [ -z "$n" ] || [ -z "$total" ]; then
+              echo "::error::Gitleaks: could not read the tree report."
+              exit 1
+            fi
+            echo "Gitleaks: tree pass found $total finding(s); $n in files this PR changes."
+            if [ "$n" -gt 0 ]; then
+              # --redact was set on the scan, so Secret/Match are already masked.
+              jq -r '.[] | "::error file=\(.File),line=\(.StartLine)::[\(.RuleID)] \(.Description)"' \
+                "${RUNNER_TEMP:-/tmp}/tree-scoped.json"
+              rc=1
+            fi
+          elif [ "$rc2" -eq 1 ]; then
+            # Leaks reported but no readable report — cannot scope them, so block.
+            echo "::error::Gitleaks: tree pass reported findings but wrote no report."
+            rc=1
+          fi
+
+          exit "$rc"
+
+      # ---- WARN-ONLY: GitHub Actions workflow lint + security -------------------
+      # actionlint catches workflow syntax/expression errors; zizmor audits for
+      # Actions-specific security issues (injection, unpinned actions, over-broad
+      # permissions, credential leaks).
+      - name: Actions lint (actionlint)
+        id: actionlint
+        if: ${{ !cancelled() && steps.scope.outputs.workflows_changed != 'false' }}
+        continue-on-error: true
+        uses: raven-actions/actionlint@3d39aea434753780c3b3d4a1a31c854b4dbf49d7  # v2
+
+      - name: Actions security (zizmor)
+        id: zizmor
+        if: ${{ !cancelled() && steps.scope.outputs.workflows_changed != 'false' }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          pipx install zizmor
+          zizmor --persona=regular .github/workflows
+
+      # ---- WARN-ONLY: Dockerfile lint -------------------------------------------
+      - name: Dockerfile (Hadolint)
+        id: hadolint
+        if: ${{ !cancelled() && steps.scope.outputs.has_dockerfile == 'true' }}
+        continue-on-error: true
+        uses: hadolint/hadolint-action@54c9adbab1582c2ef04b2016b760714a4bfde3cf  # v3.1.0
+        with:
+          dockerfile: Dockerfile
+          failure-threshold: error
+
+      # ---- BLOCKING (PR-diff): dependencies (SCA) — multi-ecosystem -------------
+      # OSV-Scanner auto-detects lockfiles across npm, PyPI, Go, Cargo, Maven/Gradle,
+      # RubyGems, Composer, NuGet, etc. Runs in PR-DIFF mode: scans the PR base and
+      # head commits, then fails ONLY on vulns newly introduced by this PR (keys
+      # present at head but not at base) — so pre-existing debt doesn't block every
+      # PR. Runs the pinned official image directly (no SARIF upload, so no GHAS).
+      # Must stay the LAST tool step: it checks out base and head in turn.
+      - name: Dependencies (OSV-Scanner)
+        id: osv
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+
+          # Extract a stable vuln key set from an OSV-Scanner JSON report:
+          #   id|package-name|package-version  (sorted, unique)
+          # Missing/empty file yields empty output (fail-safe: base treated as
+          # having no vulns, so everything at head looks "new").
+          vuln_keys() {
+            local file="$1"
+            [ -s "$file" ] || return 0
+            jq -r '.results[]?.packages[]? as $p
+                   | $p.vulnerabilities[]?.id
+                   | "\(.)|\($p.package.name)|\($p.package.version)"' \
+              "$file" 2>/dev/null | sort -u
+          }
+
+          # A repo-root osv-scanner.toml lets a repo deliberately ignore a
+          # specific advisory (e.g. a still-vulnerable dep with no fix yet).
+          # SECURITY: the ignore config is resolved from the BASE (trusted,
+          # already-merged) commit ONLY — never from PR head. Otherwise a PR
+          # could introduce a vuln AND self-approve its own ignore in the same
+          # change, bypassing the gate. New ignore entries must therefore be
+          # merged to the base branch first (passing review) before they apply.
+          cfg_mount=() cfg_arg=()
+          if git show "$BASE_SHA:osv-scanner.toml" > "${RUNNER_TEMP:-/tmp}/osv-base.toml" 2>/dev/null; then
+            cfg_mount=(-v "${RUNNER_TEMP:-/tmp}/osv-base.toml:/config/osv-scanner.toml:ro")
+            cfg_arg=(--config /config/osv-scanner.toml)
+            echo "OSV-Scanner: applying ignore config from base commit's osv-scanner.toml"
+          fi
+
+          scan() {
+            local sha="$1" out="$2"
+            git checkout -f "$sha" -q
+            # SECURITY: OSV-Scanner AUTO-LOADS any osv-scanner.toml found in the
+            # scanned tree, independent of --config. Delete all in-tree configs
+            # after checkout so an untrusted ignore list from the PR head can
+            # never auto-apply; the only ignores honored are the base config
+            # supplied via --config above.
+            find . -name osv-scanner.toml -type f -delete
+            docker run --rm -v "$PWD:/src" "${cfg_mount[@]}" \
+              ghcr.io/google/osv-scanner:v1.9.1 "${cfg_arg[@]}" \
+              --recursive --format json /src > "$out" || true
+          }
+
+          scan "$BASE_SHA" base.json
+          scan "$HEAD_SHA" head.json
+
+          vuln_keys base.json > base.txt
+          vuln_keys head.json > head.txt
+
+          # Keys in head but not in base = newly-introduced vulnerable deps.
+          comm -13 base.txt head.txt > new.txt
+
+          if [ -s new.txt ]; then
+            echo "::error::OSV-Scanner: this PR introduces new vulnerable dependencies:"
+            cat new.txt
+            exit 1
+          fi
+          echo "OSV-Scanner: no newly-introduced vulnerable dependencies."
+
+      # ---- Gate -----------------------------------------------------------------
+      - name: Security gate
+        if: ${{ !cancelled() }}
+        env:
+          BLOCKING_TOOLS: "semgrep gitleaks osv"
+          OUT_semgrep: ${{ steps.semgrep.outcome }}
+          OUT_gitleaks: ${{ steps.gitleaks.outcome }}
+          OUT_actionlint: ${{ steps.actionlint.outcome }}
+          OUT_zizmor: ${{ steps.zizmor.outcome }}
+          OUT_hadolint: ${{ steps.hadolint.outcome }}
+          OUT_osv: ${{ steps.osv.outcome }}
+          WORKFLOWS_CHANGED: ${{ steps.scope.outputs.workflows_changed }}
+          HAS_DOCKERFILE: ${{ steps.scope.outputs.has_dockerfile }}
+        run: |
+          set -uo pipefail
+          label() {
+            case "$1" in
+              semgrep) echo "SAST (Semgrep)" ;;
+              gitleaks) echo "Secrets (Gitleaks)" ;;
+              actionlint) echo "Actions lint (actionlint)" ;;
+              zizmor) echo "Actions security (zizmor)" ;;
+              hadolint) echo "Dockerfile (Hadolint)" ;;
+              osv) echo "Dependencies (OSV-Scanner)" ;;
+            esac
+          }
+          skip_reason() {
+            case "$1" in
+              actionlint|zizmor) [ "$WORKFLOWS_CHANGED" = "false" ] && echo "no change under .github/workflows/" ;;
+              hadolint) [ "$HAS_DOCKERFILE" = "false" ] && echo "no Dockerfile in repo" ;;
+            esac
+          }
+          failed=0
+          {
+            echo "### Security checks"
+            echo
+            echo "| Check | Mode | Result |"
+            echo "|---|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+          for t in semgrep gitleaks osv actionlint zizmor hadolint; do
+            var="OUT_$t"; outcome="${!var:-}"
+            mode="warn-only"
+            case " $BLOCKING_TOOLS " in *" $t "*) mode="blocking" ;; esac
+            case "$outcome" in
+              success) result="passed" ;;
+              skipped)
+                reason=$(skip_reason "$t")
+                if [ -n "$reason" ]; then
+                  result="skipped ($reason)"
+                else
+                  result="did not run"
+                fi ;;
+              *) result="FAILED" ;;
+            esac
+            if [ "$mode" = "blocking" ] && [ "$result" != "passed" ]; then
+              # A blocking tool that failed, or did not run at all, blocks.
+              echo "::error::$(label "$t") failed — open this step's log for the findings."
+              failed=1
+            elif [ "$result" = "FAILED" ]; then
+              echo "::warning::$(label "$t") reported findings (warn-only, not blocking)."
+            fi
+            echo "| $(label "$t") | $mode | $result |" >> "$GITHUB_STEP_SUMMARY"
+          done
+          exit "$failed"

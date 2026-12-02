@@ -7,9 +7,9 @@
 #   on the default activity types of the events below. Keep on: minimal.
 # - Secrets resolve from the TARGET repo's context. Put SEMGREP/SONAR tokens as
 #   ORGANIZATION secrets so every repo's run can read them.
-# - Blocking vs. non-blocking is controlled per-job via continue-on-error.
-#   Start strict where signal is high (secrets), soft where it's noisy (lint),
-#   then promote jobs to blocking as you tune.
+# - Blocking vs. non-blocking is set by BLOCKING_TOOLS in the "Security gate"
+#   step of the security-checks job. Start strict where signal is high
+#   (secrets), soft where it's noisy (lint), then promote tools as you tune.
 
 name: PR Security Pipeline
 
@@ -36,28 +36,95 @@ jobs:
     permissions:
       contents: read
 
-  # ---- BLOCKING: secrets ----------------------------------------------------
-  secrets-scan:
-    name: Secrets (Gitleaks)
+  # ---- Combined checks: one job, one checkout ------------------------------
+  # Gitleaks, Semgrep, OSV-Scanner, actionlint, zizmor and Hadolint used to run as
+  # six separate jobs of 10-40 s each. GitHub bills every job rounded UP to a whole
+  # minute, so six short jobs cost six billed minutes per PR. They now run as steps
+  # of one job (ST-4029).
+  #
+  # How blocking works now:
+  # - Every tool step has `continue-on-error: true` and `if: !cancelled()`, so one
+  #   tool's failure never stops the others from running and reporting.
+  # - The final "Security gate" step reads each step's outcome, writes a table to
+  #   the job summary, names every failed tool with ::error::, and fails the job if
+  #   a tool in BLOCKING_TOOLS failed. To promote a warn-only tool to blocking, add
+  #   its step id to BLOCKING_TOOLS.
+  #
+  # Step order matters:
+  # - Semgrep runs FIRST: `semgrep ci` refuses to run on a dirty tree, and the
+  #   Gitleaks step deletes in-tree .gitleaks.toml files.
+  # - OSV runs LAST: it checks out the base and head commits in turn.
+  security-checks:
+    name: Security checks (Gitleaks, Semgrep, OSV, actionlint, zizmor, Hadolint)
     runs-on: ubuntu-latest
+    env:
+      # SHAs are passed via env (not interpolated into scripts) to avoid any
+      # template-injection vector.
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
         with:
-          fetch-depth: 0          # need base + head commits to scan the PR range
+          fetch-depth: 0          # Gitleaks scans base..head; OSV checks out base + head
+          persist-credentials: false   # no step pushes or fetches
+
+      # The org ruleset ignores `on:` path filters, so scoping is done here.
+      # actionlint/zizmor run only when the PR touches .github/workflows/;
+      # Hadolint only when the repo has a Dockerfile. If the diff cannot be
+      # computed, the workflow checks run anyway (fail toward scanning).
+      - name: Detect what this PR touches
+        id: scope
+        run: |
+          set -uo pipefail
+          workflows_changed=true
+          if changed=$(git diff --name-only "$BASE_SHA" "$HEAD_SHA"); then
+            if printf '%s\n' "$changed" | grep -q '^\.github/workflows/'; then
+              workflows_changed=true
+            else
+              workflows_changed=false
+            fi
+          else
+            echo "::warning::Could not diff base..head; running workflow checks anyway."
+          fi
+          if git ls-files -- 'Dockerfile' '**/Dockerfile' | grep -q .; then
+            has_dockerfile=true
+          else
+            has_dockerfile=false
+          fi
+          echo "workflows_changed=$workflows_changed has_dockerfile=$has_dockerfile"
+          echo "workflows_changed=$workflows_changed" >> "$GITHUB_OUTPUT"
+          echo "has_dockerfile=$has_dockerfile" >> "$GITHUB_OUTPUT"
+
+      # ---- BLOCKING: SAST -----------------------------------------------------
+      # Previously ran in the semgrep/semgrep container (job-level `container:`),
+      # which a shared job can't use. Same rules, version pinned to the one the
+      # container was running (1.186.0).
+      - name: SAST (Semgrep)
+        id: semgrep
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        env:
+          SEMGREP_RULES: "p/security-audit p/secrets p/owasp-top-ten"
+          # Optional: set as an org secret to send findings to Semgrep Cloud.
+          SEMGREP_APP_TOKEN: ${{ secrets.SEMGREP_APP_TOKEN }}
+        run: |
+          set -euo pipefail
+          pipx install --quiet semgrep==1.186.0
+          semgrep ci
+
+      # ---- BLOCKING: secrets ----------------------------------------------------
       # Use the open-source gitleaks BINARY (MIT) via its official image.
       # The gitleaks-ACTION wrapper requires a paid GITLEAKS_LICENSE for orgs;
       # the binary does not. --redact hides secret values in logs.
       #
       # PERF: scan ONLY the commits this PR introduces (base..head) via
-      # --log-opts, instead of the entire repo history on every PR. This makes
-      # the job diff-aware (like OSV/Semgrep) so its cost scales with PR size,
-      # not repo age. SHAs are passed via env (not interpolated) for safety.
+      # --log-opts, instead of the entire repo history on every PR.
       # NOTE: a secret already committed in history is NOT re-scanned here — run
       # scripts/gitleaks-baseline.sh once per repo to catch legacy secrets.
-      - name: Gitleaks (PR diff)
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      - name: Secrets (Gitleaks)
+        id: gitleaks
+        if: ${{ !cancelled() }}
+        continue-on-error: true
         run: |
           set -uo pipefail
           # SECURITY: gitleaks AUTO-LOADS .gitleaks.toml from the scanned tree,
@@ -160,42 +227,47 @@ jobs:
 
           exit "$rc"
 
-  # ---- BLOCKING: SAST -------------------------------------------------------
-  sast-scan:
-    name: SAST (Semgrep)
-    runs-on: ubuntu-latest
-    container: semgrep/semgrep
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
-      - run: semgrep ci
-        env:
-          SEMGREP_RULES: "p/security-audit p/secrets p/owasp-top-ten"
-          # Optional: set as an org secret to send findings to Semgrep Cloud.
-          SEMGREP_APP_TOKEN: ${{ secrets.SEMGREP_APP_TOKEN }}
+      # ---- WARN-ONLY: GitHub Actions workflow lint + security -------------------
+      # actionlint catches workflow syntax/expression errors; zizmor audits for
+      # Actions-specific security issues (injection, unpinned actions, over-broad
+      # permissions, credential leaks).
+      - name: Actions lint (actionlint)
+        id: actionlint
+        if: ${{ !cancelled() && steps.scope.outputs.workflows_changed != 'false' }}
+        continue-on-error: true
+        uses: raven-actions/actionlint@3d39aea434753780c3b3d4a1a31c854b4dbf49d7  # v2
 
-  # ---- BLOCKING (PR-diff): dependencies (SCA) — multi-ecosystem ------------
-  # OSV-Scanner auto-detects lockfiles across npm, PyPI, Go, Cargo, Maven/Gradle,
-  # RubyGems, Composer, NuGet, etc. — so non-JS/Python repos aren't left unscanned.
-  # Runs in PR-DIFF mode: scans the PR base and head commits, then fails ONLY on
-  # vulns newly introduced by this PR (keys present at head but not at base) — so
-  # pre-existing debt doesn't block every PR. We still avoid the SARIF upload path
-  # that would otherwise require GitHub Advanced Security (GHAS) on private repos.
-  sca-scan:
-    name: Dependencies (OSV-Scanner)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
-        with:
-          fetch-depth: 0          # full history so we can check out base + head
-      # Run the pinned official OSV-Scanner image directly. Avoids the action
-      # wrapper (whose tag had no valid action.yml) and the SARIF upload path
-      # that would otherwise require GitHub Advanced Security on private repos.
-      # SHAs are passed via env (not interpolated into the script) to keep
-      # zizmor/actionlint happy and avoid any template-injection vector.
-      - name: OSV-Scanner (PR diff)
+      - name: Actions security (zizmor)
+        id: zizmor
+        if: ${{ !cancelled() && steps.scope.outputs.workflows_changed != 'false' }}
+        continue-on-error: true
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          pipx install zizmor
+          zizmor --persona=regular .github/workflows
+
+      # ---- WARN-ONLY: Dockerfile lint -------------------------------------------
+      - name: Dockerfile (Hadolint)
+        id: hadolint
+        if: ${{ !cancelled() && steps.scope.outputs.has_dockerfile == 'true' }}
+        continue-on-error: true
+        uses: hadolint/hadolint-action@54c9adbab1582c2ef04b2016b760714a4bfde3cf  # v3.1.0
+        with:
+          dockerfile: Dockerfile
+          failure-threshold: error
+
+      # ---- BLOCKING (PR-diff): dependencies (SCA) — multi-ecosystem -------------
+      # OSV-Scanner auto-detects lockfiles across npm, PyPI, Go, Cargo, Maven/Gradle,
+      # RubyGems, Composer, NuGet, etc. Runs in PR-DIFF mode: scans the PR base and
+      # head commits, then fails ONLY on vulns newly introduced by this PR (keys
+      # present at head but not at base) — so pre-existing debt doesn't block every
+      # PR. Runs the pinned official image directly (no SARIF upload, so no GHAS).
+      # Must stay the LAST tool step: it checks out base and head in turn.
+      - name: Dependencies (OSV-Scanner)
+        id: osv
+        if: ${{ !cancelled() }}
+        continue-on-error: true
         run: |
           set -uo pipefail
 
@@ -256,51 +328,75 @@ jobs:
           fi
           echo "OSV-Scanner: no newly-introduced vulnerable dependencies."
 
-  # ---- NON-BLOCKING to start: GitHub Actions workflow security -------------
-  # Split into two independent jobs so they run in parallel. actionlint catches
-  # workflow syntax/expression errors; zizmor audits for Actions-specific
-  # security issues (injection, unpinned actions, over-broad permissions,
-  # credential leaks). Warn-only to start; promote once tuned.
-  actionlint:
-    name: Actions lint (actionlint)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
-      - uses: raven-actions/actionlint@3d39aea434753780c3b3d4a1a31c854b4dbf49d7  # v2
-        continue-on-error: true   # warn-only; remove to make blocking
-
-  zizmor:
-    name: Actions security (zizmor)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
-      - name: zizmor
-        run: |
-          pipx install zizmor
-          zizmor --persona=regular .github/workflows
+      # ---- Gate -----------------------------------------------------------------
+      - name: Security gate
+        if: ${{ !cancelled() }}
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        continue-on-error: true   # warn-only; remove to make blocking
-
-  # ---- NON-BLOCKING to start: Dockerfile lint ------------------------------
-  dockerfile-lint:
-    name: Dockerfile (Hadolint)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
-      - name: Hadolint
-        if: ${{ hashFiles('**/Dockerfile') != '' }}
-        uses: hadolint/hadolint-action@54c9adbab1582c2ef04b2016b760714a4bfde3cf  # v3.1.0
-        with:
-          dockerfile: Dockerfile
-          failure-threshold: error
-        continue-on-error: true   # warn-only; remove this line to make it block
+          BLOCKING_TOOLS: "semgrep gitleaks osv"
+          OUT_semgrep: ${{ steps.semgrep.outcome }}
+          OUT_gitleaks: ${{ steps.gitleaks.outcome }}
+          OUT_actionlint: ${{ steps.actionlint.outcome }}
+          OUT_zizmor: ${{ steps.zizmor.outcome }}
+          OUT_hadolint: ${{ steps.hadolint.outcome }}
+          OUT_osv: ${{ steps.osv.outcome }}
+          WORKFLOWS_CHANGED: ${{ steps.scope.outputs.workflows_changed }}
+          HAS_DOCKERFILE: ${{ steps.scope.outputs.has_dockerfile }}
+        run: |
+          set -uo pipefail
+          label() {
+            case "$1" in
+              semgrep) echo "SAST (Semgrep)" ;;
+              gitleaks) echo "Secrets (Gitleaks)" ;;
+              actionlint) echo "Actions lint (actionlint)" ;;
+              zizmor) echo "Actions security (zizmor)" ;;
+              hadolint) echo "Dockerfile (Hadolint)" ;;
+              osv) echo "Dependencies (OSV-Scanner)" ;;
+            esac
+          }
+          skip_reason() {
+            case "$1" in
+              actionlint|zizmor) [ "$WORKFLOWS_CHANGED" = "false" ] && echo "no change under .github/workflows/" ;;
+              hadolint) [ "$HAS_DOCKERFILE" = "false" ] && echo "no Dockerfile in repo" ;;
+            esac
+          }
+          failed=0
+          {
+            echo "### Security checks"
+            echo
+            echo "| Check | Mode | Result |"
+            echo "|---|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+          for t in semgrep gitleaks osv actionlint zizmor hadolint; do
+            var="OUT_$t"; outcome="${!var:-}"
+            mode="warn-only"
+            case " $BLOCKING_TOOLS " in *" $t "*) mode="blocking" ;; esac
+            case "$outcome" in
+              success) result="passed" ;;
+              skipped)
+                reason=$(skip_reason "$t")
+                if [ -n "$reason" ]; then
+                  result="skipped ($reason)"
+                else
+                  result="did not run"
+                fi ;;
+              *) result="FAILED" ;;
+            esac
+            if [ "$mode" = "blocking" ] && [ "$result" != "passed" ]; then
+              # A blocking tool that failed, or did not run at all, blocks.
+              echo "::error::$(label "$t") failed — open this step's log for the findings."
+              failed=1
+            elif [ "$result" = "FAILED" ]; then
+              echo "::warning::$(label "$t") reported findings (warn-only, not blocking)."
+            fi
+            echo "| $(label "$t") | $mode | $result |" >> "$GITHUB_STEP_SUMMARY"
+          done
+          exit "$failed"
 
   # ---- Failure comment ------------------------------------------------------
   comment-on-failure:
     name: Comment on failure
     runs-on: ubuntu-latest
-    needs: [shai-hulud-guard, secrets-scan, sast-scan, sca-scan]
+    needs: [shai-hulud-guard, security-checks]
     if: failure()
     steps:
       - uses: mshick/add-pr-comment@b8f338c590a895d50bcbfa6c5859251edc8952fc  # v2

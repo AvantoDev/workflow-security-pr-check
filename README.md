@@ -64,19 +64,29 @@ runs, so a PR can't skip the scan by avoiding certain paths.
 
 ## What the pipeline checks
 
-Defined in [`.github/workflows/pr-security.yml`](.github/workflows/pr-security.yml). Each
-scanner is an independent job; they run in **parallel**.
+Defined in [`.github/workflows/pr-security.yml`](.github/workflows/pr-security.yml). Two
+jobs run in **parallel**: the malware guard, and one `security-checks` job that runs every
+other scanner as its own step after a single checkout. (They used to be six separate jobs;
+GitHub bills each job rounded up to a whole minute, so six jobs of 10–40 s billed six
+minutes per PR. ST-4029.)
 
-| Job | Tool | What it catches | Status |
+The `security-checks` job always runs every tool, even after one fails, and ends with a
+**Security gate** step that writes a per-tool table to the job summary and names each failed
+tool. The scoping below is done inside the job because the org ruleset ignores `on:` filters:
+
+- actionlint and zizmor run only when the PR changes a file under `.github/workflows/`.
+- Hadolint runs only when the repo has a `Dockerfile`.
+
+| Job / step | Tool | What it catches | Status |
 | --- | --- | --- | --- |
-| `shai-hulud-guard` | Inline IOC scan ([`shai-hulud-guard.yml`](.github/workflows/shai-hulud-guard.yml)) | Shai-Hulud supply-chain malware indicators (`SEC-2026-051501`) | 🔴 Blocking |
-| `secrets-scan` | Gitleaks (binary, via Docker) | Hardcoded secrets / credentials **introduced by the PR** (commit range + merge-result tree, scoped to changed files) | 🔴 Blocking |
-| `sast-scan` | Semgrep (`p/security-audit p/secrets p/owasp-top-ten`) | Code-level vulns: injection, XSS, insecure crypto, OWASP Top 10 | 🔴 Blocking |
-| `sca-scan` | OSV-Scanner (PR-diff mode) | Known-vulnerable dependencies **newly introduced by the PR** | 🔴 Blocking |
-| `actionlint` | actionlint | GitHub Actions workflow syntax/expression errors | 🟡 Warn-only |
-| `zizmor` | zizmor | Actions security issues (injection, unpinned actions, broad permissions) | 🟡 Warn-only |
-| `dockerfile-lint` | Hadolint | Dockerfile hardening / best practices | 🟡 Warn-only |
-| `comment-on-failure` | add-pr-comment | Posts a PR comment when a **blocking** check fails | n/a |
+| `shai-hulud-guard` (job) | Inline IOC scan ([`shai-hulud-guard.yml`](.github/workflows/shai-hulud-guard.yml)) | Shai-Hulud supply-chain malware indicators (`SEC-2026-051501`) | 🔴 Blocking |
+| `semgrep` (step) | Semgrep 1.186.0 (`p/security-audit p/secrets p/owasp-top-ten`) | Code-level vulns: injection, XSS, insecure crypto, OWASP Top 10 | 🔴 Blocking |
+| `gitleaks` (step) | Gitleaks (binary, via Docker) | Hardcoded secrets / credentials **introduced by the PR** (commit range + merge-result tree, scoped to changed files) | 🔴 Blocking |
+| `osv` (step) | OSV-Scanner (PR-diff mode) | Known-vulnerable dependencies **newly introduced by the PR** | 🔴 Blocking |
+| `actionlint` (step) | actionlint | GitHub Actions workflow syntax/expression errors | 🟡 Warn-only |
+| `zizmor` (step) | zizmor | Actions security issues (injection, unpinned actions, broad permissions) | 🟡 Warn-only |
+| `hadolint` (step) | Hadolint | Dockerfile hardening / best practices | 🟡 Warn-only |
+| `comment-on-failure` (job) | add-pr-comment | Posts a PR comment when a **blocking** check fails (only runs then) | n/a |
 
 ### Notable design details
 
@@ -104,13 +114,16 @@ It is multi-ecosystem: npm, PyPI, Go, Cargo, Maven/Gradle, RubyGems, Composer, N
 
 ## Blocking vs. warn-only
 
-Controlled **per job** via `continue-on-error`:
+Inside `security-checks`, every tool step has `continue-on-error: true` so all tools run.
+Blocking is decided by the final **Security gate** step:
 
-- **Blocking** (no `continue-on-error`): a failure marks the required check red and **blocks
-  merge**.
-- **Warn-only** (`continue-on-error: true`): the job runs and surfaces findings in the logs
-  but does **not** block. Promote a job to blocking by **removing** its `continue-on-error`
-  line **and** adding the job to `comment-on-failure`'s `needs:` list.
+- **Blocking**: tools listed in the gate's `BLOCKING_TOOLS` (`semgrep gitleaks osv`). If one
+  fails, or does not run at all, the gate fails the job, the required check goes red and
+  **merge is blocked**.
+- **Warn-only**: every other tool. Findings show as a warning and in the summary table but do
+  **not** block. Promote a tool to blocking by adding its step id to `BLOCKING_TOOLS`.
+
+The malware guard is its own job and always blocks.
 
 Philosophy: start strict where signal is high (secrets, supply-chain, SAST, new vulns),
 soft where it's noisy (lint), then promote as findings are tuned.
@@ -294,10 +307,11 @@ secrets** and work out of the box.
     -f access_level=organization
   ```
 
-### Promoting a warn-only job to blocking
-1. Remove its `continue-on-error: true` line.
-2. Add the job name to `comment-on-failure`'s `needs:` array.
-3. Validate on the test repo, then merge.
+### Promoting a warn-only tool to blocking
+1. Add its step id (`actionlint`, `zizmor` or `hadolint`) to `BLOCKING_TOOLS` in the
+   **Security gate** step of the `security-checks` job. Leave its `continue-on-error: true`
+   as it is; the gate decides.
+2. Validate on the test repo, then merge.
 
 ### Pinning (recommended hardening)
 Action and image versions are currently pinned by tag (e.g. `osv-scanner:v1.9.1`,
