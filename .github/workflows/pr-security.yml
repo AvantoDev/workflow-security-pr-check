@@ -66,7 +66,10 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
         with:
           fetch-depth: 0          # Gitleaks scans base..head; OSV checks out base + head
-          persist-credentials: false   # no step pushes or fetches
+          # Keep the default persisted credentials: `semgrep ci` runs
+          # `git fetch origin <sha>` for its diff-aware baseline. Without
+          # credentials that fetch fails on private repos and Semgrep exits 0
+          # without scanning (seen after #30 merged).
 
       # The org ruleset ignores `on:` path filters, so scoping is done here.
       # actionlint/zizmor run only when the PR touches .github/workflows/;
