@@ -70,7 +70,7 @@ jobs:
 
       # The org ruleset ignores `on:` path filters, so scoping is done here.
       # actionlint/zizmor run only when the PR touches .github/workflows/;
-      # Hadolint only when the repo has a Dockerfile. If the diff cannot be
+      # Hadolint only when the repo has a root Dockerfile. If the diff cannot be
       # computed, the workflow checks run anyway (fail toward scanning).
       - name: Detect what this PR touches
         id: scope
@@ -86,7 +86,8 @@ jobs:
           else
             echo "::warning::Could not diff base..head; running workflow checks anyway."
           fi
-          if git ls-files -- 'Dockerfile' '**/Dockerfile' | grep -q .; then
+          # Hadolint lints the root Dockerfile only, so check for that one.
+          if [ -f Dockerfile ]; then
             has_dockerfile=true
           else
             has_dockerfile=false
@@ -244,7 +245,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          pipx install zizmor
+          pipx install zizmor==1.33.1
           zizmor --persona=regular .github/workflows
 
       # ---- WARN-ONLY: Dockerfile lint -------------------------------------------
@@ -356,7 +357,7 @@ jobs:
           skip_reason() {
             case "$1" in
               actionlint|zizmor) [ "$WORKFLOWS_CHANGED" = "false" ] && echo "no change under .github/workflows/" ;;
-              hadolint) [ "$HAS_DOCKERFILE" = "false" ] && echo "no Dockerfile in repo" ;;
+              hadolint) [ "$HAS_DOCKERFILE" = "false" ] && echo "no root Dockerfile" ;;
             esac
           }
           failed=0
