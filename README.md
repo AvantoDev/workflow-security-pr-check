@@ -75,7 +75,7 @@ The `security-checks` job always runs every tool, even after one fails, and ends
 tool. The scoping below is done inside the job because the org ruleset ignores `on:` filters:
 
 - actionlint and zizmor run only when the PR changes a file under `.github/workflows/`.
-- Hadolint runs only when the repo has a `Dockerfile`.
+- Hadolint runs only when the repo has a `Dockerfile` at its root (the file it lints).
 
 | Job / step | Tool | What it catches | Status |
 | --- | --- | --- | --- |

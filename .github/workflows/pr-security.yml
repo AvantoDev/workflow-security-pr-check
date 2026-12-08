@@ -66,11 +66,14 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
         with:
           fetch-depth: 0          # Gitleaks scans base..head; OSV checks out base + head
-          persist-credentials: false   # no step pushes or fetches
+          # Keep the default persisted credentials: `semgrep ci` runs
+          # `git fetch origin <sha>` for its diff-aware baseline. Without
+          # credentials that fetch fails on private repos and Semgrep exits 0
+          # without scanning (seen after #30 merged).
 
       # The org ruleset ignores `on:` path filters, so scoping is done here.
       # actionlint/zizmor run only when the PR touches .github/workflows/;
-      # Hadolint only when the repo has a Dockerfile. If the diff cannot be
+      # Hadolint only when the repo has a root Dockerfile. If the diff cannot be
       # computed, the workflow checks run anyway (fail toward scanning).
       - name: Detect what this PR touches
         id: scope
@@ -86,7 +89,8 @@ jobs:
           else
             echo "::warning::Could not diff base..head; running workflow checks anyway."
           fi
-          if git ls-files -- 'Dockerfile' '**/Dockerfile' | grep -q .; then
+          # Hadolint lints the root Dockerfile only, so check for that one.
+          if [ -f Dockerfile ]; then
             has_dockerfile=true
           else
             has_dockerfile=false
@@ -244,7 +248,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          pipx install zizmor
+          pipx install zizmor==1.33.1
           zizmor --persona=regular .github/workflows
 
       # ---- WARN-ONLY: Dockerfile lint -------------------------------------------
@@ -356,7 +360,7 @@ jobs:
           skip_reason() {
             case "$1" in
               actionlint|zizmor) [ "$WORKFLOWS_CHANGED" = "false" ] && echo "no change under .github/workflows/" ;;
-              hadolint) [ "$HAS_DOCKERFILE" = "false" ] && echo "no Dockerfile in repo" ;;
+              hadolint) [ "$HAS_DOCKERFILE" = "false" ] && echo "no root Dockerfile" ;;
             esac
           }
           failed=0
