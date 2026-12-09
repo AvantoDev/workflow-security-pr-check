@@ -50,7 +50,11 @@ permissions:
 jobs:
   scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 20   # bound the run so a hang can't wedge a required-check merge gate
+    # Bound the run so a hang can't wedge a required-check merge gate. 45, not 20:
+    # a full-tree scan of AvantoDev/ai-claude-agents passed 20 minutes in 2026-12
+    # (four runs on PR #532 cancelled at 20:00 with no finding), so 20 had become
+    # a cap on normal runs, not a hang guard.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
         with:
