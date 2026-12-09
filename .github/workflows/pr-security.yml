@@ -53,6 +53,8 @@ jobs:
   # Step order matters:
   # - Semgrep runs FIRST: `semgrep ci` refuses to run on a dirty tree, and the
   #   Gitleaks step deletes in-tree .gitleaks.toml files.
+  # - "Restore full history" runs right after Semgrep, whose fetch leaves the
+  #   checkout shallow; Gitleaks and OSV need the full base..head history.
   # - OSV runs LAST: it checks out the base and head commits in turn.
   security-checks:
     name: Security checks (Gitleaks, Semgrep, OSV, actionlint, zizmor, Hadolint)
@@ -115,6 +117,30 @@ jobs:
           set -euo pipefail
           pipx install --quiet semgrep==1.186.0
           semgrep ci
+
+      # `semgrep ci` fetches the PR commits again for its diff-aware baseline,
+      # and that fetch leaves the checkout shallow even after fetch-depth: 0.
+      # Gitleaks then sees only part of base..head, treats the oldest commit it
+      # can see as a root commit and reports its whole tree as new (32 false
+      # findings on back-nest-graphql-gateway #2210), while the commits past the
+      # boundary go unscanned. OSV's base checkout needs full history too.
+      # No continue-on-error: if history can't be restored, the job fails
+      # instead of scanning a partial range.
+      - name: Restore full history
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          if [ "$(git rev-parse --is-shallow-repository)" = "true" ]; then
+            echo "Checkout is shallow after Semgrep; fetching full history"
+            git fetch --quiet --unshallow --no-tags origin
+          fi
+          if [ "$(git rev-parse --is-shallow-repository)" = "true" ]; then
+            echo "::error::Checkout is still shallow; refusing to scan a partial commit range"
+            exit 1
+          fi
+          git cat-file -e "${BASE_SHA}^{commit}"
+          git cat-file -e "${HEAD_SHA}^{commit}"
+          echo "Commits in base..head: $(git rev-list --count --no-merges "${BASE_SHA}..${HEAD_SHA}")"
 
       # ---- BLOCKING: secrets ----------------------------------------------------
       # Use the open-source gitleaks BINARY (MIT) via its official image.
