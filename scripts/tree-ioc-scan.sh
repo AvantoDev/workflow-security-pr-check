@@ -384,6 +384,37 @@ mapfile -t FILES < <(
 
 echo "tree-ioc-scan: ${#FILES[@]} tracked file(s) under review"
 
+# ---- Pre-pass: one multi-pattern grep per check over every file ------------
+# Running each pattern as its own grep on each file costs 21+ full reads per
+# file, which took 20+ minutes on doc-heavy repos (ai-claude-agents, ~85 MB of
+# text). Grep -e p1 -e p2 ... matches exactly the lines any single -e pN
+# matches (same engine, same flags), so these sets only decide WHICH files go
+# through the unchanged per-pattern checks below. A grep error (exit >1) on any
+# batch fails the scan closed instead of silently skipping files.
+PREFILTER_JOBS="$(nproc 2>/dev/null || echo 2)"
+REGULAR_FILES=()
+for f in "${FILES[@]}"; do [ -n "$f" ] && [ -f "$f" ] && REGULAR_FILES+=("$f"); done
+prefilter() {           # prefilter <assoc-array-name> <ERE>...
+  local -n _set="$1"; shift
+  local args=() p hit out rc
+  for p in "$@"; do args+=(-e "$p"); done
+  out="$(mktemp)"
+  [ ${#REGULAR_FILES[@]} -eq 0 ] && { rm -f "$out"; return 0; }
+  printf '%s\0' "${REGULAR_FILES[@]}" \
+    | LC_ALL=C xargs -0 -r -P "$PREFILTER_JOBS" -n 256 \
+        sh -c 'grep -lIEZ "$@"; rc=$?; [ "$rc" -le 1 ] || exit 255' sh "${args[@]}" -- > "$out"
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    rm -f "$out"; echo "::error::prefilter grep failed (xargs exit $rc)"; exit 3
+  fi
+  while IFS= read -r -d '' hit; do _set["$hit"]=1; done < "$out"
+  rm -f "$out"
+}
+declare -A IOC_CAND=() PADDED_CAND=() PIPED_CAND=()
+prefilter IOC_CAND    "${CONFIRMED_IOCS[@]}"
+prefilter PADDED_CAND "$PADDED_CODE_RE"
+prefilter PIPED_CAND  "$PIPED_EXEC"
+
 for f in "${FILES[@]}"; do
   [ -z "$f" ] && continue
   [ -f "$f" ] || continue                      # deleted/submodule entry
@@ -484,7 +515,7 @@ for f in "${FILES[@]}"; do
       *.md|*.markdown|*.mdx|*.txt|*.rst) doc_like=1 ;;
       *) doc_like=0 ;;
     esac
-    for p in "${CONFIRMED_IOCS[@]}"; do
+    [ -n "${IOC_CAND[$f]:-}" ] && for p in "${CONFIRMED_IOCS[@]}"; do
       if hit=$(LC_ALL=C grep -nIE -m1 -e "$p" "$f" 2>/dev/null); then
         if [ "$doc_like" = "1" ]; then
           echo "::warning file=$f::IOC string in documentation (not blocking): ${hit:0:160}"
@@ -514,7 +545,7 @@ for f in "${FILES[@]}"; do
         # Using one regex for the offset too keeps the reported position on the run that actually
         # has code after it; taking the first ' {200,}' in the file can point at an unrelated
         # earlier run and send the reader to the wrong place.
-        if LC_ALL=C grep -qE "$PADDED_CODE_RE" "$f" 2>/dev/null; then
+        if [ -n "${PADDED_CAND[$f]:-}" ] && LC_ALL=C grep -qE "$PADDED_CODE_RE" "$f" 2>/dev/null; then
           # Offset only, not the line: the match is thousands of characters wide and would bury
           # the rest of the log.
           col=$(LC_ALL=C grep -boE "$PADDED_CODE_RE" "$f" 2>/dev/null | head -1 | cut -d: -f1)
@@ -530,7 +561,7 @@ for f in "${FILES[@]}"; do
     case "$f" in
       *.md|*.txt|*.rst|*/README*|*docs/*) : ;;       # documentation quotes these legitimately
       *)
-        if LC_ALL=C grep -qE "$PIPED_EXEC" "$f" 2>/dev/null; then
+        if [ -n "${PIPED_CAND[$f]:-}" ] && LC_ALL=C grep -qE "$PIPED_EXEC" "$f" 2>/dev/null; then
           echo "::warning file=$f::fetches a remote script and pipes it into a shell. Confirm the host is trusted
         and pin what you execute; this is a known delivery pattern."
         fi
