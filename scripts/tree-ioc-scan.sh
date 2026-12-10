@@ -389,8 +389,12 @@ echo "tree-ioc-scan: ${#FILES[@]} tracked file(s) under review"
 # file, which took 20+ minutes on doc-heavy repos (ai-claude-agents, ~85 MB of
 # text). Grep -e p1 -e p2 ... matches exactly the lines any single -e pN
 # matches (same engine, same flags), so these sets only decide WHICH files go
-# through the unchanged per-pattern checks below. A grep error (exit >1) on any
-# batch fails the scan closed instead of silently skipping files.
+# through the unchanged per-pattern checks below. No -I here: GNU grep -I drops
+# a file at the first NUL byte anywhere in it, but the padded-code and piped-exec
+# checks run without -I, so a text file with a NUL past the first buffer would
+# be skipped. Leaving -I off only widens the candidate set; the IOC loop keeps
+# its own -nIE. A grep error (exit >1) on any batch fails the scan closed
+# instead of silently skipping files.
 PREFILTER_JOBS="$(nproc 2>/dev/null || echo 2)"
 REGULAR_FILES=()
 for f in "${FILES[@]}"; do [ -n "$f" ] && [ -f "$f" ] && REGULAR_FILES+=("$f"); done
@@ -402,7 +406,7 @@ prefilter() {           # prefilter <assoc-array-name> <ERE>...
   [ ${#REGULAR_FILES[@]} -eq 0 ] && { rm -f "$out"; return 0; }
   printf '%s\0' "${REGULAR_FILES[@]}" \
     | LC_ALL=C xargs -0 -r -P "$PREFILTER_JOBS" -n 256 \
-        sh -c 'grep -lIEZ "$@"; rc=$?; [ "$rc" -le 1 ] || exit 255' sh "${args[@]}" -- > "$out"
+        sh -c 'grep -lEZ "$@"; rc=$?; [ "$rc" -le 1 ] || exit 255' sh "${args[@]}" -- > "$out"
   rc=$?
   if [ "$rc" -ne 0 ]; then
     rm -f "$out"; echo "::error::prefilter grep failed (xargs exit $rc)"; exit 3
